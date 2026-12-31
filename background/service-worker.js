@@ -147,11 +147,19 @@ async function updateRunState(patch) {
 
 async function appendAuditResult(entry) {
   const { auditResults = [] } = await chrome.storage.local.get('auditResults');
-  auditResults.push({
+  const newItem = {
     id: `res_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     capturedAt: new Date().toISOString(),
     ...entry
-  });
+  };
+  const existingIdx = entry.siteIndex > 0
+    ? auditResults.findIndex(r => r.siteIndex === entry.siteIndex && r.stepLabel === entry.stepLabel)
+    : -1;
+  if (existingIdx >= 0) {
+    auditResults[existingIdx] = newItem;
+  } else {
+    auditResults.push(newItem);
+  }
   await chrome.storage.local.set({ auditResults });
 }
 
@@ -692,7 +700,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           .filter(r => r.screenshotDataUrl)
           .map((r, i) => ({
             dataUrl: r.screenshotDataUrl,
-            filename: r.filename || `Audit_Screenshot_${i + 1}.png`
+            filename: r.filename || `Audit_Screenshot_${i + 1}.png`,
+            label: `${r.siteName || 'Site'} (${r.stepLabel || i + 1})`
           }));
 
         if (shots.length === 0) {
@@ -702,13 +711,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         const markerId = message.markerId || '';
 
-        // Send ONE screenshot per executeScript call so we NEVER hit Chrome's multi-megabyte IPC payload limit!
+        // Paste each distinct screenshot one-by-one (NO duplicate dropEvt, NO raw DOM appendChild!)
         for (let i = 0; i < shots.length; i++) {
           await chrome.scripting.executeScript({
             target: { tabId, frameIds: [frameId] },
             world: 'MAIN',
-            args: [shots[i].dataUrl, shots[i].filename, i, shots.length, markerId],
-            func: async (dataUrl, filename, idx, total, mId) => {
+            args: [shots[i].dataUrl, shots[i].filename, shots[i].label, i, shots.length, markerId],
+            func: async (dataUrl, filename, label, idx, total, mId) => {
               const wait = (ms) => new Promise(r => setTimeout(r, ms));
 
               function dataUrlToFile(dUrl, fname) {
@@ -720,7 +729,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 for (let j = 0; j < binStr.length; j++) {
                   bytes[j] = binStr.charCodeAt(j);
                 }
-                return new File([bytes], fname, { type: mime, lastModified: Date.now() });
+                return new File([bytes], fname, { type: mime, lastModified: Date.now() + idx });
               }
 
               function getPmView(el) {
@@ -754,7 +763,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
               const editorEl = findTargetEditor(mId);
 
-              // Show progress toast so user sees each separate image dropping in
               let toast = document.getElementById('tua-paste-toast');
               if (!toast) {
                 toast = document.createElement('div');
@@ -765,14 +773,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   'box-shadow:0 10px 25px rgba(0,0,0,0.35);border:1px solid #22c55e;pointer-events:none;';
                 document.documentElement.appendChild(toast);
               }
-              toast.textContent = `📋 Pasting separate image ${idx + 1} of ${total}...`;
+              toast.textContent = `📋 Pasting ${idx + 1}/${total}: ${label}...`;
 
               const viewBefore = getPmView(editorEl);
               if (idx === 0 && viewBefore?.state?.selection?.constructor) {
                 window.__tuaPmSelClass = viewBefore.state.selection.constructor;
               }
 
-              // Move cursor below previous image before pasting image 2..N so each screenshot is a separate block
+              // Move cursor cleanly to the end of the editor WITHOUT raw DOM mutation (never appendChild inside ProseMirror!)
               if (idx > 0) {
                 if (viewBefore && viewBefore.state && viewBefore.dispatch) {
                   try {
@@ -798,84 +806,43 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   editorEl.selectionStart = editorEl.selectionEnd = editorEl.value.length;
                 } else {
                   try {
-                    const p = document.createElement('p');
-                    p.appendChild(document.createElement('br'));
-                    editorEl.appendChild(p);
+                    editorEl.focus();
                     const sel = window.getSelection();
                     if (sel) {
-                      const range = document.createRange();
-                      range.setStart(p, 0);
-                      range.collapse(true);
-                      sel.removeAllRanges();
-                      sel.addRange(range);
+                      sel.selectAllChildren(editorEl);
+                      sel.collapseToEnd();
                     }
+                    editorEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, bubbles: true }));
                   } catch (_) {}
                 }
-                await wait(90);
+                await wait(120);
               }
 
               if (editorEl?.focus) editorEl.focus();
 
-              const curViewPre = getPmView(editorEl);
-              const prevDocSize = curViewPre?.state?.doc?.content?.size ?? -1;
-              const prevChildCount = curViewPre?.state?.doc?.childCount ?? -1;
               const prevHtmlLen = editorEl?.innerHTML?.length ?? 0;
 
               const file = dataUrlToFile(dataUrl, filename);
               const dt = new DataTransfer();
               dt.items.add(file);
 
-              let pasteEvt;
-              try {
-                pasteEvt = new ClipboardEvent('paste', {
-                  bubbles: true,
-                  cancelable: true,
-                  composed: true,
-                  clipboardData: dt
-                });
-                if (!pasteEvt.clipboardData || pasteEvt.clipboardData.files.length === 0) {
-                  pasteEvt = new Event('paste', { bubbles: true, cancelable: true, composed: true });
-                  Object.defineProperty(pasteEvt, 'clipboardData', { value: dt, configurable: true });
-                }
-              } catch (_) {
-                pasteEvt = new Event('paste', { bubbles: true, cancelable: true, composed: true });
-                Object.defineProperty(pasteEvt, 'clipboardData', { value: dt, configurable: true });
-              }
-
+              const pasteEvt = new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                clipboardData: dt
+              });
               editorEl.dispatchEvent(pasteEvt);
 
-              let inserted = false;
+              // Wait for Jira to register this image placeholder before moving to the next screenshot
               const waitStart = Date.now();
               while (Date.now() - waitStart < 900) {
-                await wait(70);
-                const curView = getPmView(editorEl);
-                if (curView?.state?.doc) {
-                  if (curView.state.doc.content.size !== prevDocSize || curView.state.doc.childCount !== prevChildCount) {
-                    inserted = true;
-                    break;
-                  }
-                } else if ((editorEl?.innerHTML?.length ?? 0) !== prevHtmlLen) {
-                  inserted = true;
+                await wait(80);
+                if ((editorEl?.innerHTML?.length ?? 0) !== prevHtmlLen) {
                   break;
                 }
               }
-
-              if (!inserted) {
-                try {
-                  const dropDt = new DataTransfer();
-                  dropDt.items.add(file);
-                  const dropEvt = new DragEvent('drop', {
-                    bubbles: true,
-                    cancelable: true,
-                    composed: true,
-                    dataTransfer: dropDt
-                  });
-                  editorEl.dispatchEvent(dropEvt);
-                  await wait(350);
-                } catch (_) {}
-              } else {
-                await wait(140);
-              }
+              await wait(250);
 
               if (idx === total - 1) {
                 if (editorEl?.removeAttribute && mId) {

@@ -1,7 +1,7 @@
 // Terminated User Access Auditor - Precision Site-Aware Content Script (Smart Render & Spinner Detection)
 (() => {
-  if (window.__tuaContentLoadedV15) return;
-  window.__tuaContentLoadedV15 = true;
+  if (window.__tuaContentLoadedV16) return;
+  window.__tuaContentLoadedV16 = true;
   document.querySelectorAll('#tua-helper-bar').forEach(el => el.remove());
 
   let currentHighlightedElements = [];
