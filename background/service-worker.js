@@ -355,7 +355,7 @@ async function pasteEmailInMatchingFrameInput(
 
 async function captureTabEvidence({ tabId, siteName, siteIndex, stepLabel, activeQuery, email, hideCtrlFOverlay = false, autoDownload = false, isM365 = false }) {
   const tab = await chrome.tabs.update(tabId, { active: true });
-  await sleep(isM365 ? 300 : 150);
+  await sleep(120);
 
   let details = {
     url: tab?.url || '',
@@ -380,7 +380,7 @@ async function captureTabEvidence({ tabId, siteName, siteIndex, stepLabel, activ
     }
   } catch (_) {}
 
-  await sleep(isM365 ? 220 : 80);
+  await sleep(80);
   const screenshotDataUrl = await captureVisibleTabWithRetry(tab.windowId);
 
   try {
@@ -425,9 +425,9 @@ async function runSingleSiteOnTab(site, tabId, config, progressIndex, totalSites
   const autoDownload = Boolean(config.autoDownloadScreenshots);
 
   await chrome.tabs.update(tabId, { active: true });
-  await waitForTabComplete(tabId, isM365 ? 25000 : 12000);
+  await waitForTabComplete(tabId, isM365 ? 20000 : 12000);
   await ensureContentScriptReady(tabId);
-  await sleep(isM365 ? Math.max(800, settleMs) : settleMs);
+  await sleep(settleMs);
 
   if (site.mode === 'user_groups_ctrlf') {
     await updateRunState({
@@ -519,7 +519,7 @@ async function runSingleSiteOnTab(site, tabId, config, progressIndex, totalSites
       isM365,
       { progress: progressIndex, total: totalSites, siteName: site.name }
     );
-    await sleep(isM365 ? 500 : 250);
+    await sleep(150);
 
     await captureTabEvidence({
       tabId,

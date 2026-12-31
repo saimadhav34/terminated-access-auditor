@@ -1,7 +1,7 @@
 // Terminated User Access Auditor - Precision Site-Aware Content Script (Smart Render & Spinner Detection)
 (() => {
-  if (window.__tuaContentLoadedV13) return;
-  window.__tuaContentLoadedV13 = true;
+  if (window.__tuaContentLoadedV14) return;
+  window.__tuaContentLoadedV14 = true;
   document.querySelectorAll('#tua-helper-bar').forEach(el => el.remove());
 
   let currentHighlightedElements = [];
@@ -110,7 +110,7 @@
     );
   }
 
-  // Check if page is still showing a blank screen or active loading spinners/shimmers (especially M365 Admin Center)
+  // Check if page is still showing a blank screen or active loading spinners (especially M365 Admin Center)
   function isPageStillLoadingOrBlank(checkM365Strict = false) {
     if (document.readyState !== 'complete') return true;
     const bodyText = (document.body?.innerText || '').trim();
@@ -122,7 +122,7 @@
         return true;
       }
 
-      // On M365, top suite bar + left nav can have ~300 chars while the right-side Active Users pane is still white/blank!
+      // On M365, top suite bar + left nav can have ~300 chars while the right-side Active Users pane is still white/blank
       const mainEl = document.querySelector('main, [role="main"], #mainContent, [data-automation-id="MainContent"]');
       if (mainEl) {
         const mainText = (mainEl.innerText || '').replace(/\s+/g, ' ').trim();
@@ -141,11 +141,11 @@
       }
     }
 
-    // Check for visible loading spinners / shimmers in M365, PagerDuty, Lucidchart, Okta
+    // IMPORTANT: Never match .ms-Shimmer-container or [class*="shimmer"] because Fluent UI's ShimmeredDetailsList
+    // keeps .ms-Shimmer-container mounted permanently around the loaded Active Users table!
+    // Only check true transient loading spinners that disappear once data renders.
     const spinners = querySelectorAllDeep(
-      '.ms-Spinner, .fui-Spinner, .ms-Shimmer-container, .ms-Shimmer, .fui-Skeleton, ' +
-      '[class*="shimmer" i], [class*="skeleton" i], [role="progressbar"], ' +
-      '[aria-busy="true"], .loading-spinner, [class*="spinner" i], [class*="loadingOverlay" i]'
+      '.ms-Spinner, .fui-Spinner, .ms-Shimmer-shimmerWrapper, .loading-spinner, [class*="loadingOverlay" i]'
     ).filter(el => {
       if (!el.getBoundingClientRect) return false;
       const win = el.ownerDocument?.defaultView || window;
@@ -158,13 +158,14 @@
     return spinners.length > 0;
   }
 
-  // Wait until search results have finished loading and DOM text has settled (fast when quick, patient when M365 is slow)
+  // Wait until search results have finished loading and are visible (captures immediately once visible!)
   async function waitForSearchResultsToSettle(email, maxWaitMs = 9000, isM365 = false, preSearchMainText = '') {
     const start = Date.now();
     const emailLower = (email || '').toLowerCase().trim();
     const noResultsKeywords = [
       'we couldn\'t find',
       'didn\'t find',
+      'try a different search',
       'no results',
       'no users found',
       'no matching',
@@ -176,8 +177,8 @@
       'no records found'
     ];
 
-    // Give the page time to kick off its network search / spinner
-    await sleep(isM365 ? 650 : 350);
+    // Brief 300ms kick-off so the search request/spinner starts
+    await sleep(300);
 
     let lastTextLength = -1;
     let stableTicks = 0;
@@ -187,9 +188,9 @@
       const bodyLower = (document.body?.innerText || '').toLowerCase();
 
       if (!loading) {
-        // If explicit "no results" text appeared, results are definitely ready!
+        // Instant exit as soon as explicit "no results" / "we couldn't find" message is visible!
         if (noResultsKeywords.some(kw => bodyLower.includes(kw))) {
-          await sleep(isM365 ? 300 : 200);
+          await sleep(120);
           await waitNextPaint();
           return;
         }
@@ -201,11 +202,10 @@
           const mainChanged = preSearchMainText ? curMainText !== preSearchMainText : true;
           const elapsed = Date.now() - start;
 
-          if ((mainChanged || elapsed >= 2600 || (emailLower && curMainText.toLowerCase().includes(emailLower))) && curMainText.length >= 30) {
+          if ((mainChanged || elapsed >= 1500 || (emailLower && curMainText.toLowerCase().includes(emailLower))) && curMainText.length >= 30) {
             if (Math.abs(curMainText.length - lastTextLength) <= 5) {
               stableTicks++;
-              if (stableTicks >= 4) {
-                await sleep(200);
+              if (stableTicks >= 2) {
                 await waitNextPaint();
                 return;
               }
@@ -217,7 +217,6 @@
             stableTicks = 0;
           }
         } else {
-          // Check if DOM text length has stabilized for 3 consecutive checks (~450ms)
           const currentLen = bodyLower.length;
           if (currentLen > 50 && Math.abs(currentLen - lastTextLength) <= 5) {
             stableTicks++;
@@ -234,7 +233,7 @@
         stableTicks = 0;
       }
 
-      await sleep(150);
+      await sleep(120);
     }
 
     await waitNextPaint();
@@ -598,11 +597,11 @@
       };
     }
 
-    // On M365, wait if initial Active Users table spinner/shimmer is still active so M365 doesn't wipe our typed search
-    if (isM365) {
+    // On M365, only wait if an actual spinner or blank white pane is present (0ms when already loaded!)
+    if (isM365 && isPageStillLoadingOrBlank(true)) {
       const loadWaitStart = Date.now();
-      while (Date.now() - loadWaitStart < 10000 && isPageStillLoadingOrBlank(true)) {
-        await sleep(180);
+      while (Date.now() - loadWaitStart < 6000 && isPageStillLoadingOrBlank(true)) {
+        await sleep(120);
       }
       if (!inputEl.isConnected || !isElementVisible(inputEl)) {
         inputEl = findBestUserOrEmailInput(preferUpperPeopleSearch, preferEmailColumn, true) || inputEl;
@@ -619,14 +618,14 @@
       : '';
 
     setNativeInputValue(inputEl, email);
-    await sleep(isM365 ? 180 : 120);
+    await sleep(120);
 
     const desc = getElementDescriptorText(inputEl);
     const isPeopleDropdownSearch = preferUpperPeopleSearch || desc.includes('search for people') || desc.includes('people, apps');
     if (!isPeopleDropdownSearch) {
       triggerSearchSubmit(inputEl);
-      // Wait until the search spinner disappears and the filtered table results render!
-      await waitForSearchResultsToSettle(email, isM365 ? 18000 : 4000, isM365, preSearchMainText);
+      // Wait only until the search spinner disappears and the result appears on screen!
+      await waitForSearchResultsToSettle(email, isM365 ? 10000 : 4000, isM365, preSearchMainText);
     }
 
     return {
@@ -1008,12 +1007,12 @@
         }
 
         if (message.type === 'PREPARE_FOR_SCREENSHOT') {
-          // Wait until page is not blank and any loading spinners have finished before taking the screenshot!
+          // Only wait if page is genuinely still blank or spinning (0ms wait when result is already visible!)
           const isM365 = Boolean(message.isM365) || isM365Host();
-          const maxPrepWait = isM365 ? 25000 : 8000;
+          const maxPrepWait = isM365 ? 8000 : 6000;
           const waitStart = Date.now();
           while (Date.now() - waitStart < maxPrepWait && isPageStillLoadingOrBlank(isM365)) {
-            await sleep(180);
+            await sleep(120);
           }
 
           const bar = document.getElementById('tua-helper-bar');
@@ -1021,9 +1020,6 @@
           if (message.hideCtrlFOverlay) {
             const overlay = document.getElementById('tua-ctrlf-overlay');
             if (overlay) overlay.classList.add('tua-hidden');
-          }
-          if (isM365) {
-            await sleep(200);
           }
           await waitNextPaint();
           const details = gatherSiteDetails(message.email || '');
