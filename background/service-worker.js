@@ -780,47 +780,82 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 window.__tuaPmSelClass = viewBefore.state.selection.constructor;
               }
 
-              // Move cursor cleanly to the end of the editor WITHOUT raw DOM mutation (never appendChild inside ProseMirror!)
-              if (idx > 0) {
-                if (viewBefore && viewBefore.state && viewBefore.dispatch) {
+              function countMediaBlocks(el) {
+                if (!el || !el.querySelectorAll) return 0;
+                const mediaNodes = el.querySelectorAll(
+                  '.mediaSingleView-content-wrap, [data-node-type="mediaSingle"], [data-prosemirror-node-name="mediaSingle"]'
+                );
+                if (mediaNodes.length > 0) return mediaNodes.length;
+                return el.querySelectorAll('[data-testid*="media-card"], img').length;
+              }
+
+              function placeCursorInTrailingParagraph(el) {
+                const view = getPmView(el);
+                if (view && view.state && view.dispatch) {
                   try {
-                    let tr = viewBefore.state.tr;
-                    const paragraphType = viewBefore.state.schema?.nodes?.paragraph;
+                    let tr = view.state.tr;
+                    const paragraphType = view.state.schema?.nodes?.paragraph;
                     const lastChild = tr.doc.lastChild;
                     if (paragraphType && (!lastChild || lastChild.type !== paragraphType || lastChild.content.size > 0)) {
                       tr = tr.insert(tr.doc.content.size, paragraphType.create());
                     }
-                    const SelCtor = window.__tuaPmSelClass || viewBefore.state.selection?.constructor;
+                    const SelCtor = window.__tuaPmSelClass || view.state.selection?.constructor;
                     if (SelCtor && typeof SelCtor.atEnd === 'function') {
                       tr = tr.setSelection(SelCtor.atEnd(tr.doc));
                     }
-                    viewBefore.dispatch(tr);
-                    viewBefore.focus();
-                  } catch (_) {}
-                } else if (editorEl.tagName === 'TEXTAREA' || editorEl.tagName === 'INPUT') {
-                  const val = editorEl.value || '';
-                  if (val.length > 0 && !val.endsWith('\n')) {
-                    editorEl.value = val + '\n';
-                    editorEl.dispatchEvent(new Event('input', { bubbles: true }));
-                  }
-                  editorEl.selectionStart = editorEl.selectionEnd = editorEl.value.length;
-                } else {
-                  try {
-                    editorEl.focus();
-                    const sel = window.getSelection();
-                    if (sel) {
-                      sel.selectAllChildren(editorEl);
-                      sel.collapseToEnd();
-                    }
-                    editorEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, bubbles: true }));
+                    view.dispatch(tr);
+                    view.focus();
+                    return;
                   } catch (_) {}
                 }
-                await wait(120);
+
+                if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+                  const val = el.value || '';
+                  if (val.length > 0 && !val.endsWith('\n')) {
+                    el.value = val + '\n';
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                  }
+                  el.selectionStart = el.selectionEnd = el.value.length;
+                  el.focus();
+                  return;
+                }
+
+                try {
+                  el.focus();
+                  // Find Jira ProseMirror's trailing <p> element at the bottom of the editor
+                  const directParagraphs = Array.from(el.children || []).filter(ch => ch.tagName === 'P');
+                  const targetP = directParagraphs.length > 0 ? directParagraphs[directParagraphs.length - 1] : null;
+                  const sel = window.getSelection();
+
+                  if (targetP && sel) {
+                    targetP.scrollIntoView({ block: 'nearest' });
+                    const range = document.createRange();
+                    range.setStart(targetP, 0);
+                    range.collapse(true);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                    document.dispatchEvent(new Event('selectionchange'));
+                  } else if (sel) {
+                    // Step off any selected mediaSingle node and create a paragraph below
+                    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, bubbles: true }));
+                    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+                    sel.selectAllChildren(el);
+                    sel.collapseToEnd();
+                    document.dispatchEvent(new Event('selectionchange'));
+                  }
+                } catch (_) {}
+              }
+
+              // Move cursor into trailing <p> below previous image so previous image is NEVER overwritten!
+              if (idx > 0) {
+                placeCursorInTrailingParagraph(editorEl);
+                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                await wait(180);
               }
 
               if (editorEl?.focus) editorEl.focus();
 
-              const prevHtmlLen = editorEl?.innerHTML?.length ?? 0;
+              const prevMediaCount = countMediaBlocks(editorEl);
 
               const file = dataUrlToFile(dataUrl, filename);
               const dt = new DataTransfer();
@@ -834,15 +869,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               });
               editorEl.dispatchEvent(pasteEvt);
 
-              // Wait for Jira to register this image placeholder before moving to the next screenshot
+              // Wait specifically until THIS screenshot's mediaSingle block is added to the editor
+              // (never tricked by background upload progress changes on earlier images!)
               const waitStart = Date.now();
-              while (Date.now() - waitStart < 900) {
-                await wait(80);
-                if ((editorEl?.innerHTML?.length ?? 0) !== prevHtmlLen) {
+              while (Date.now() - waitStart < 2500) {
+                await wait(90);
+                if (countMediaBlocks(editorEl) > prevMediaCount) {
                   break;
                 }
               }
-              await wait(250);
+              // Give Jira's trailing-node & selection handler time to settle before advancing cursor
+              await wait(320);
 
               if (idx === total - 1) {
                 if (editorEl?.removeAttribute && mId) {
