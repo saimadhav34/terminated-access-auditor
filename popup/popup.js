@@ -77,7 +77,7 @@ function loadImage(dataUrl) {
   });
 }
 
-// Copy all captured screenshots into the clipboard (pure images ONLY — no text or headers)
+// Copy all captured screenshots as separate individual images (never stitched into one vertical photo!)
 async function copyAllScreenshotsFromStorage() {
   const { auditResults = [] } = await chrome.storage.local.get('auditResults');
   const validShots = auditResults.filter(r => r.screenshotDataUrl);
@@ -85,38 +85,29 @@ async function copyAllScreenshotsFromStorage() {
     throw new Error('No screenshots captured yet.');
   }
 
-  const loadedImages = await Promise.all(validShots.map(r => loadImage(r.screenshotDataUrl)));
-  const GAP_HEIGHT = 8;
-  const maxWidth = Math.max(...loadedImages.map(img => img.naturalWidth || img.width || 1280));
-  const totalHeight = loadedImages.reduce(
-    (sum, img, idx) => sum + (img.naturalHeight || img.height || 720) + (idx < loadedImages.length - 1 ? GAP_HEIGHT : 0),
-    0
-  );
+  const batchId = `tua_batch_${Date.now()}`;
+  await chrome.storage.local.set({
+    tuaMultiPasteBatch: {
+      batchId,
+      copiedAt: Date.now(),
+      count: validShots.length
+    }
+  });
 
-  const canvas = document.createElement('canvas');
-  canvas.width = maxWidth;
-  canvas.height = totalHeight;
-  const ctx = canvas.getContext('2d');
+  // Ensure already-open Jira / ticket tabs have content script ready for separate-image Ctrl+V paste
+  chrome.runtime.sendMessage({ type: 'PREPARE_MULTI_PASTE_TABS' }).catch(() => {});
 
-  let yOffset = 0;
-  for (let i = 0; i < validShots.length; i++) {
-    const img = loadedImages[i];
-    const w = img.naturalWidth || img.width;
-    const h = img.naturalHeight || img.height;
-    ctx.drawImage(img, 0, yOffset, w, h);
-    yOffset += h + GAP_HEIGHT;
-  }
-
-  const stitchedPngBlob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-
-  // Pure <img> tags only — zero text
-  const htmlParts = validShots.map(r => `<img src="${r.screenshotDataUrl}" style="max-width:100%;display:block;margin-bottom:8px;" />`).join('');
-  const htmlBlob = new Blob([`<div>${htmlParts}</div>`], { type: 'text/html' });
+  // Separate <p><img /></p> tags (no stitched image/png blob!)
+  const htmlParts = validShots
+    .map((r, i) => `<p><img src="${r.screenshotDataUrl}" alt="${escapeHtml(r.filename || `Screenshot_${i + 1}.png`)}" style="max-width:100%;display:block;margin-bottom:12px;" /></p>`)
+    .join('');
+  const htmlBlob = new Blob([`<div data-tua-batch="${batchId}">${htmlParts}</div>`], { type: 'text/html' });
+  const textBlob = new Blob([`[TUA_BATCH:${batchId}]`], { type: 'text/plain' });
 
   await navigator.clipboard.write([
     new ClipboardItem({
-      'image/png': stitchedPngBlob,
-      'text/html': htmlBlob
+      'text/html': htmlBlob,
+      'text/plain': textBlob
     })
   ]);
 
@@ -313,16 +304,16 @@ stopBtn.addEventListener('click', async () => {
 
 copyAllPopupBtn.addEventListener('click', async () => {
   try {
-    copyAllPopupBtn.textContent = '⏳ Copying All Screenshots...';
+    copyAllPopupBtn.textContent = '⏳ Copying Separate Screenshots...';
     const count = await copyAllScreenshotsFromStorage();
-    copyAllPopupBtn.textContent = `✅ Copied All ${count} Images! Press Ctrl+V Anywhere`;
-    statusText.textContent = `Copied all ${count} screenshots to clipboard — press Ctrl+V to paste!`;
+    copyAllPopupBtn.textContent = `✅ Copied ${count} Separate Images! Press Ctrl+V`;
+    statusText.textContent = `Copied ${count} separate screenshots — press Ctrl+V in Jira to paste them individually!`;
     setTimeout(() => {
-      copyAllPopupBtn.textContent = '📋 Copy All Captured Screenshots (Paste All with Ctrl+V)';
+      copyAllPopupBtn.textContent = '📋 Copy All Separate Screenshots (Ctrl+V)';
     }, 3000);
   } catch (err) {
     statusText.textContent = `⚠️ ${err?.message || 'Could not copy screenshots'}`;
-    copyAllPopupBtn.textContent = '📋 Copy All Captured Screenshots (Paste All with Ctrl+V)';
+    copyAllPopupBtn.textContent = '📋 Copy All Separate Screenshots (Ctrl+V)';
   }
 });
 

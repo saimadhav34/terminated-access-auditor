@@ -1,7 +1,8 @@
 // Terminated User Access Auditor - Precision Site-Aware Content Script (Smart Render & Spinner Detection)
 (() => {
-  if (window.__tuaContentLoaded) return;
-  window.__tuaContentLoaded = true;
+  if (window.__tuaContentLoadedV13) return;
+  window.__tuaContentLoadedV13 = true;
+  document.querySelectorAll('#tua-helper-bar').forEach(el => el.remove());
 
   let currentHighlightedElements = [];
 
@@ -100,15 +101,50 @@
     return rect.width > 20 && rect.height > 10;
   }
 
+  function isM365Host(host = location.hostname.toLowerCase()) {
+    return (
+      host.includes('microsoft.com') ||
+      host.includes('cloud.microsoft') ||
+      host.includes('office.com') ||
+      host.includes('office365.com')
+    );
+  }
+
   // Check if page is still showing a blank screen or active loading spinners/shimmers (especially M365 Admin Center)
-  function isPageStillLoadingOrBlank() {
+  function isPageStillLoadingOrBlank(checkM365Strict = false) {
     if (document.readyState !== 'complete') return true;
     const bodyText = (document.body?.innerText || '').trim();
     if (bodyText.length < 25) return true;
 
+    const host = location.hostname.toLowerCase();
+    if (checkM365Strict || isM365Host(host)) {
+      if (host.includes('microsoftonline.com') || host.includes('login.live.com')) {
+        return true;
+      }
+
+      // On M365, top suite bar + left nav can have ~300 chars while the right-side Active Users pane is still white/blank!
+      const mainEl = document.querySelector('main, [role="main"], #mainContent, [data-automation-id="MainContent"]');
+      if (mainEl) {
+        const mainText = (mainEl.innerText || '').replace(/\s+/g, ' ').trim();
+        if (mainText.length < 30) return true;
+        if (mainText.length < 90 && /^(loading|working on it|please wait|fetching)/i.test(mainText)) {
+          return true;
+        }
+      } else if (window.innerWidth > 760) {
+        const rightPaneContent = Array.from(
+          document.querySelectorAll('h1, h2, table, [role="grid"], [role="table"], [role="searchbox"], input')
+        ).filter(el => {
+          const r = el.getBoundingClientRect();
+          return r.width > 20 && r.height > 10 && r.left >= 225 && r.top >= 68;
+        });
+        if (rightPaneContent.length === 0) return true;
+      }
+    }
+
     // Check for visible loading spinners / shimmers in M365, PagerDuty, Lucidchart, Okta
     const spinners = querySelectorAllDeep(
-      '.ms-Spinner, .fui-Spinner, .ms-Shimmer-container, [role="progressbar"], ' +
+      '.ms-Spinner, .fui-Spinner, .ms-Shimmer-container, .ms-Shimmer, .fui-Skeleton, ' +
+      '[class*="shimmer" i], [class*="skeleton" i], [role="progressbar"], ' +
       '[aria-busy="true"], .loading-spinner, [class*="spinner" i], [class*="loadingOverlay" i]'
     ).filter(el => {
       if (!el.getBoundingClientRect) return false;
@@ -123,11 +159,12 @@
   }
 
   // Wait until search results have finished loading and DOM text has settled (fast when quick, patient when M365 is slow)
-  async function waitForSearchResultsToSettle(email, maxWaitMs = 9000) {
+  async function waitForSearchResultsToSettle(email, maxWaitMs = 9000, isM365 = false, preSearchMainText = '') {
     const start = Date.now();
     const emailLower = (email || '').toLowerCase().trim();
     const noResultsKeywords = [
       'we couldn\'t find',
+      'didn\'t find',
       'no results',
       'no users found',
       'no matching',
@@ -139,36 +176,60 @@
       'no records found'
     ];
 
-    // Give the page 350ms to kick off its network search / spinner
-    await sleep(350);
+    // Give the page time to kick off its network search / spinner
+    await sleep(isM365 ? 650 : 350);
 
     let lastTextLength = -1;
     let stableTicks = 0;
 
     while (Date.now() - start < maxWaitMs) {
-      const loading = isPageStillLoadingOrBlank();
+      const loading = isPageStillLoadingOrBlank(isM365);
       const bodyLower = (document.body?.innerText || '').toLowerCase();
 
       if (!loading) {
         // If explicit "no results" text appeared, results are definitely ready!
         if (noResultsKeywords.some(kw => bodyLower.includes(kw))) {
-          await sleep(200);
+          await sleep(isM365 ? 300 : 200);
           await waitNextPaint();
           return;
         }
 
-        // Check if DOM text length has stabilized for 3 consecutive checks (~450ms)
-        const currentLen = bodyLower.length;
-        if (currentLen > 50 && Math.abs(currentLen - lastTextLength) <= 5) {
-          stableTicks++;
-          if (stableTicks >= 3) {
-            await waitNextPaint();
-            return;
+        if (isM365) {
+          const curMainText = (document.querySelector('main, [role="main"]')?.innerText || '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const mainChanged = preSearchMainText ? curMainText !== preSearchMainText : true;
+          const elapsed = Date.now() - start;
+
+          if ((mainChanged || elapsed >= 2600 || (emailLower && curMainText.toLowerCase().includes(emailLower))) && curMainText.length >= 30) {
+            if (Math.abs(curMainText.length - lastTextLength) <= 5) {
+              stableTicks++;
+              if (stableTicks >= 4) {
+                await sleep(200);
+                await waitNextPaint();
+                return;
+              }
+            } else {
+              stableTicks = 0;
+            }
+            lastTextLength = curMainText.length;
+          } else {
+            stableTicks = 0;
           }
         } else {
-          stableTicks = 0;
+          // Check if DOM text length has stabilized for 3 consecutive checks (~450ms)
+          const currentLen = bodyLower.length;
+          if (currentLen > 50 && Math.abs(currentLen - lastTextLength) <= 5) {
+            stableTicks++;
+            if (stableTicks >= 3) {
+              await waitNextPaint();
+              return;
+            }
+          } else {
+            stableTicks = 0;
+          }
+          lastTextLength = currentLen;
         }
-        lastTextLength = currentLen;
       } else {
         stableTicks = 0;
       }
@@ -340,7 +401,7 @@
     }
   }
 
-  function findBestUserOrEmailInput(preferUpperPeopleSearch = false, preferEmailColumn = false) {
+  function findBestUserOrEmailInput(preferUpperPeopleSearch = false, preferEmailColumn = false, forceM365 = false) {
     const host = location.hostname.toLowerCase();
     const allInputs = querySelectorAllDeep(
       'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="password"]):not([type="submit"]):not([type="button"]), [role="searchbox"], [role="combobox"]'
@@ -348,27 +409,57 @@
 
     if (allInputs.length === 0) return null;
 
-    // 1. M365 ADMIN CENTER: Wait specifically for the Active Users search box (never the top O365 suite header)
-    if (host.includes('microsoft.com')) {
-      for (const el of allInputs) {
+    // 1. M365 ADMIN CENTER: Wait specifically for the Active Users search box (never top O365 suite bar or left nav)
+    if (forceM365 || isM365Host(host)) {
+      if (host.includes('microsoftonline.com') || host.includes('login.live.com')) {
+        return null;
+      }
+
+      const m365Candidates = allInputs.filter(el => {
         const rect = el.getBoundingClientRect();
-        if (rect.top < 65) continue; // Skip top O365 suite bar
+        if (rect.top < 68) return false; // Skip top O365 suite bar
+        if (window.innerWidth > 760 && rect.left < 225) return false; // Skip left navigation sidebar
+        if (
+          el.closest &&
+          el.closest('nav, [role="navigation"], [class*="LeftNav" i], #O365_Header, #O365_SearchBoxContainer, [role="banner"]')
+        ) {
+          return false;
+        }
         const desc = getElementDescriptorText(el);
-        const cls = (el.className || '').toString().toLowerCase();
+        if (desc.includes('navigation') || desc.includes('copilot')) return false;
+        return true;
+      });
+
+      for (const el of m365Candidates) {
+        const desc = getElementDescriptorText(el);
         if (
           desc.includes('active user') ||
           desc.includes('search active users') ||
           desc.includes('find a user') ||
-          desc.includes('search') ||
-          cls.includes('ms-searchbox') ||
-          cls.includes('fui-input') ||
-          el.getAttribute('type') === 'search' ||
-          el.getAttribute('role') === 'searchbox'
+          desc.includes('search all') ||
+          desc.includes('filter')
         ) {
           return el;
         }
       }
-      // On M365, if only the top O365 header bar is loaded so far, return null so polling waits for the Active Users table to finish loading!
+
+      if (!isPageStillLoadingOrBlank(true)) {
+        for (const el of m365Candidates) {
+          const desc = getElementDescriptorText(el);
+          const cls = (el.className || '').toString().toLowerCase();
+          if (
+            desc.includes('search') ||
+            cls.includes('ms-searchbox') ||
+            cls.includes('fui-input') ||
+            el.getAttribute('type') === 'search' ||
+            el.getAttribute('role') === 'searchbox'
+          ) {
+            return el;
+          }
+        }
+      }
+
+      // On M365, if only the top header / left nav or loading spinner is present, return null so polling waits!
       return null;
     }
 
@@ -459,28 +550,34 @@
     return bestEl;
   }
 
-  // Fast 120ms polling up to 22 seconds so fast sites run in <0.2s and slow sites (like M365) wait until the real search box renders
-  async function waitForUserSearchInput(maxWaitMs = 22000, preferUpperPeopleSearch = false, preferEmailColumn = false) {
+  // Fast 120ms polling so fast sites run in <0.2s and slow sites (like M365) wait until the real search box renders
+  async function waitForUserSearchInput(maxWaitMs = 22000, preferUpperPeopleSearch = false, preferEmailColumn = false, forceM365 = false) {
     const start = Date.now();
     while (Date.now() - start < maxWaitMs) {
-      const inputEl = findBestUserOrEmailInput(preferUpperPeopleSearch, preferEmailColumn);
+      const inputEl = findBestUserOrEmailInput(preferUpperPeopleSearch, preferEmailColumn, forceM365);
       if (inputEl) {
         return inputEl;
       }
       await sleep(120);
     }
-    return findBestUserOrEmailInput(preferUpperPeopleSearch, preferEmailColumn);
+    return findBestUserOrEmailInput(preferUpperPeopleSearch, preferEmailColumn, forceM365);
   }
 
-  async function locateAndPasteEmail(email, preferUpperPeopleSearch = false, preferEmailColumn = false) {
+  async function locateAndPasteEmail(
+    email,
+    preferUpperPeopleSearch = false,
+    preferEmailColumn = false,
+    isM365Flag = false,
+    maxPollMs = null
+  ) {
     if (!email) return { foundInput: false, message: 'No email provided' };
 
-    const isM365 = location.hostname.toLowerCase().includes('microsoft.com');
-    const maxWait = isM365 ? 25000 : 12000;
+    const isM365 = Boolean(isM365Flag) || isM365Host();
+    const maxWait = maxPollMs ?? (isM365 ? 25000 : 12000);
 
-    let inputEl = await waitForUserSearchInput(maxWait, preferUpperPeopleSearch, preferEmailColumn);
+    let inputEl = await waitForUserSearchInput(maxWait, preferUpperPeopleSearch, preferEmailColumn, isM365);
 
-    if (!inputEl) {
+    if (!inputEl && !isM365) {
       const triggers = querySelectorAllDeep('button, [role="button"], a').filter(el => {
         if (!isElementVisible(el)) return false;
         const txt = getElementDescriptorText(el);
@@ -489,15 +586,27 @@
       if (triggers.length > 0) {
         triggers[0].click();
         await sleep(300);
-        inputEl = findBestUserOrEmailInput(preferUpperPeopleSearch, preferEmailColumn);
+        inputEl = findBestUserOrEmailInput(preferUpperPeopleSearch, preferEmailColumn, isM365);
       }
     }
 
     if (!inputEl) {
       return {
         foundInput: false,
+        stillLoading: isM365 ? isPageStillLoadingOrBlank(true) : false,
         message: 'Input not found in main frame'
       };
+    }
+
+    // On M365, wait if initial Active Users table spinner/shimmer is still active so M365 doesn't wipe our typed search
+    if (isM365) {
+      const loadWaitStart = Date.now();
+      while (Date.now() - loadWaitStart < 10000 && isPageStillLoadingOrBlank(true)) {
+        await sleep(180);
+      }
+      if (!inputEl.isConnected || !isElementVisible(inputEl)) {
+        inputEl = findBestUserOrEmailInput(preferUpperPeopleSearch, preferEmailColumn, true) || inputEl;
+      }
     }
 
     inputEl.scrollIntoView({ behavior: 'instant', block: 'center' });
@@ -505,15 +614,19 @@
     inputEl.classList.add('tua-highlight-box');
     currentHighlightedElements.push(inputEl);
 
+    const preSearchMainText = isM365
+      ? (document.querySelector('main, [role="main"]')?.innerText || '').replace(/\s+/g, ' ').trim()
+      : '';
+
     setNativeInputValue(inputEl, email);
-    await sleep(120);
+    await sleep(isM365 ? 180 : 120);
 
     const desc = getElementDescriptorText(inputEl);
     const isPeopleDropdownSearch = preferUpperPeopleSearch || desc.includes('search for people') || desc.includes('people, apps');
     if (!isPeopleDropdownSearch) {
       triggerSearchSubmit(inputEl);
       // Wait until the search spinner disappears and the filtered table results render!
-      await waitForSearchResultsToSettle(email, isM365 ? 10000 : 4000);
+      await waitForSearchResultsToSettle(email, isM365 ? 18000 : 4000, isM365, preSearchMainText);
     }
 
     return {
@@ -856,82 +969,6 @@
     };
   }
 
-  async function initFloatingHelperBar() {
-    if (window !== window.top) return;
-    const { auditConfig, showHelperBar = true } = await chrome.storage.local.get(['auditConfig', 'showHelperBar']);
-    if (!showHelperBar || !auditConfig?.userEmail) return;
-    if (document.getElementById('tua-helper-bar')) return;
-
-    const bar = document.createElement('div');
-    bar.id = 'tua-helper-bar';
-    bar.innerHTML = `
-      <span class="tua-helper-title">🛡️ Access Auditor (${auditConfig.userEmail})</span>
-      <button class="tua-helper-action" data-act="paste-email">1. Paste Email</button>
-      <button class="tua-helper-action" data-act="groups-tab">2. Groups Tab</button>
-      <button class="tua-helper-action tua-primary" data-act="ctrlf-reporting">Ctrl+F "reporting" + 📸</button>
-      <button class="tua-helper-action tua-primary" data-act="ctrlf-tableau">Ctrl+F "tableau" + 📸</button>
-      <button class="tua-helper-action" data-act="ctrlf-email">Ctrl+F Email + 📸</button>
-      <button class="tua-helper-action" data-act="snap-only">📸 Screenshot</button>
-      <button class="tua-helper-action" data-act="close-bar" title="Hide bar">✕</button>
-      <span class="tua-helper-status" id="tua-helper-status"></span>
-    `;
-    document.documentElement.appendChild(bar);
-
-    const statusEl = bar.querySelector('#tua-helper-status');
-    const setStatus = (msg) => {
-      if (statusEl) statusEl.textContent = msg;
-    };
-
-    bar.addEventListener('click', async (e) => {
-      const btn = e.target.closest('button[data-act]');
-      if (!btn) return;
-      const act = btn.getAttribute('data-act');
-      const { auditConfig: latestCfg } = await chrome.storage.local.get('auditConfig');
-      const email = latestCfg?.userEmail || auditConfig.userEmail || '';
-
-      if (act === 'close-bar') {
-        bar.remove();
-        return;
-      }
-      if (act === 'paste-email') {
-        const res = await locateAndPasteEmail(email);
-        setStatus(res.message);
-      } else if (act === 'groups-tab') {
-        const res = await openUserAndNavigateToGroupsTab(email);
-        setStatus(res.clickedGroupsTab ? `Opened ${res.groupsTabLabel}` : 'Groups tab not found');
-      } else if (act === 'ctrlf-reporting') {
-        await performCtrlFSearch('reporting', true);
-        await requestBackgroundScreenshot('Ctrl+F reporting', email, 'reporting');
-        setStatus('Saved "reporting" screenshot!');
-      } else if (act === 'ctrlf-tableau') {
-        await performCtrlFSearch('tableau', true);
-        await requestBackgroundScreenshot('Ctrl+F tableau', email, 'tableau');
-        setStatus('Saved "tableau" screenshot!');
-      } else if (act === 'ctrlf-email') {
-        await performCtrlFSearch(email, true);
-        await requestBackgroundScreenshot(`Ctrl+F ${email}`, email, email);
-        setStatus('Saved Email screenshot!');
-      } else if (act === 'snap-only') {
-        await requestBackgroundScreenshot('Manual Screenshot', email, '');
-        setStatus('Screenshot saved!');
-      }
-    });
-  }
-
-  async function requestBackgroundScreenshot(stepLabel, email, activeQuery) {
-    const bar = document.getElementById('tua-helper-bar');
-    if (bar) bar.classList.add('tua-screenshot-hide');
-    await waitNextPaint();
-    const details = gatherSiteDetails(email);
-    await chrome.runtime.sendMessage({
-      type: 'CAPTURE_CURRENT_TAB_EVIDENCE',
-      stepLabel,
-      activeQuery,
-      details
-    });
-    if (bar) bar.classList.remove('tua-screenshot-hide');
-  }
-
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     (async () => {
       try {
@@ -944,7 +981,9 @@
           const res = await locateAndPasteEmail(
             message.email,
             Boolean(message.preferUpperPeopleSearch),
-            Boolean(message.preferEmailColumn)
+            Boolean(message.preferEmailColumn),
+            Boolean(message.isM365),
+            message.maxPollMs ?? null
           );
           sendResponse({ ok: true, ...res });
           return;
@@ -970,16 +1009,21 @@
 
         if (message.type === 'PREPARE_FOR_SCREENSHOT') {
           // Wait until page is not blank and any loading spinners have finished before taking the screenshot!
+          const isM365 = Boolean(message.isM365) || isM365Host();
+          const maxPrepWait = isM365 ? 25000 : 8000;
           const waitStart = Date.now();
-          while (Date.now() - waitStart < 8000 && isPageStillLoadingOrBlank()) {
-            await sleep(150);
+          while (Date.now() - waitStart < maxPrepWait && isPageStillLoadingOrBlank(isM365)) {
+            await sleep(180);
           }
 
           const bar = document.getElementById('tua-helper-bar');
-          if (bar) bar.classList.add('tua-screenshot-hide');
+          if (bar) bar.remove();
           if (message.hideCtrlFOverlay) {
             const overlay = document.getElementById('tua-ctrlf-overlay');
             if (overlay) overlay.classList.add('tua-hidden');
+          }
+          if (isM365) {
+            await sleep(200);
           }
           await waitNextPaint();
           const details = gatherSiteDetails(message.email || '');
@@ -988,8 +1032,6 @@
         }
 
         if (message.type === 'RESTORE_AFTER_SCREENSHOT') {
-          const bar = document.getElementById('tua-helper-bar');
-          if (bar) bar.classList.remove('tua-screenshot-hide');
           sendResponse({ ok: true });
           return;
         }
@@ -1006,5 +1048,66 @@
     return true;
   });
 
-  initFloatingHelperBar().catch(() => {});
+  // Intercept Ctrl+V after "Copy All Screenshots" so Jira & ticket editors paste each screenshot as a separate image
+  let isMultiPasting = false;
+
+  function onCaptureMultiScreenshotPaste(event) {
+    if (!event.isTrusted) return;
+    const html = event.clipboardData?.getData('text/html') || '';
+    const text = event.clipboardData?.getData('text/plain') || '';
+    if (!html.includes('data-tua-batch=') && !text.startsWith('[TUA_BATCH:')) {
+      return;
+    }
+
+    // Google Docs natively pastes separate <p><img .../></p> elements from text/html
+    if (location.hostname === 'docs.google.com' && location.pathname.startsWith('/document/')) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+    if (isMultiPasting) return;
+    isMultiPasting = true;
+
+    const doc = event.target?.ownerDocument || document;
+    const rawTarget = event.target instanceof Element ? event.target : doc.activeElement;
+    const editorEl =
+      rawTarget?.closest?.('.ProseMirror, [contenteditable="true"], textarea, input') ||
+      doc.activeElement ||
+      doc.body;
+
+    const markerId = `tua_target_${Date.now()}`;
+    if (editorEl && editorEl.setAttribute) {
+      editorEl.setAttribute('data-tua-paste-target', markerId);
+    }
+
+    chrome.runtime.sendMessage({
+      type: 'PASTE_ALL_SCREENSHOTS_SEQUENTIALLY',
+      markerId
+    }).catch(() => {}).finally(() => {
+      setTimeout(() => {
+        isMultiPasting = false;
+      }, 1000);
+    });
+  }
+
+  const attachedPasteDocs = new WeakSet();
+  function attachMultiPasteListener(doc) {
+    if (!doc || attachedPasteDocs.has(doc)) return;
+    attachedPasteDocs.add(doc);
+    doc.addEventListener('paste', onCaptureMultiScreenshotPaste, true);
+  }
+
+  attachMultiPasteListener(document);
+  document.addEventListener('mouseover', () => {
+    document.querySelectorAll('iframe').forEach(ifr => {
+      try {
+        if (ifr.contentDocument) attachMultiPasteListener(ifr.contentDocument);
+      } catch (_) {}
+    });
+  }, { passive: true });
+
+  // Remove any legacy floating helper bar if present
+  document.getElementById('tua-helper-bar')?.remove();
 })();

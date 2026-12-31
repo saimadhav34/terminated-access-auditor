@@ -60,6 +60,22 @@ const DEFAULT_CONFIG = {
   sites: DEFAULT_SITES
 };
 
+async function purgeLegacyBarsAndRefreshTabs() {
+  try {
+    const allTabs = await chrome.tabs.query({});
+    for (const t of allTabs) {
+      if (!t.id || !t.url || !/^https?:\/\//i.test(t.url)) continue;
+      chrome.scripting.executeScript({
+        target: { tabId: t.id },
+        func: () => {
+          document.querySelectorAll('#tua-helper-bar').forEach(el => el.remove());
+        }
+      }).catch(() => {});
+      ensureContentScriptReady(t.id).catch(() => {});
+    }
+  } catch (_) {}
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   const { auditConfig } = await chrome.storage.local.get('auditConfig');
   if (!auditConfig) {
@@ -69,10 +85,54 @@ chrome.runtime.onInstalled.addListener(async () => {
       auditRunState: { running: false, statusText: 'Ready', progress: 0, total: 6 }
     });
   }
+  await chrome.storage.local.set({ showHelperBar: false });
+  await purgeLegacyBarsAndRefreshTabs();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  purgeLegacyBarsAndRefreshTabs();
 });
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function isM365Site(site) {
+  if (!site) return false;
+  if (site.id === 'site_3') return true;
+  const u = (site.url || '').toLowerCase();
+  const n = (site.name || '').toLowerCase();
+  return (
+    n.includes('m365') ||
+    n.includes('microsoft') ||
+    u.includes('microsoft.com') ||
+    u.includes('cloud.microsoft') ||
+    u.includes('office.com') ||
+    u.includes('office365.com')
+  );
+}
+
+function isMicrosoftSsoRedirectUrl(url = '') {
+  const u = url.toLowerCase();
+  return (
+    u.includes('login.microsoftonline.com') ||
+    u.includes('login.live.com') ||
+    u.includes('autologon.microsoftazuread-sso.com') ||
+    u.includes('device.login.microsoftonline.com')
+  );
+}
+
+async function captureVisibleTabWithRetry(windowId, maxAttempts = 3) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+    } catch (err) {
+      lastErr = err;
+      await sleep(550);
+    }
+  }
+  throw lastErr || new Error('Failed to capture tab screenshot');
 }
 
 async function updateRunState(patch) {
@@ -136,26 +196,60 @@ async function ensureContentScriptReady(tabId) {
   }
 }
 
-async function pasteEmailInMatchingFrameInput(tabId, email, preferUpperPeopleSearch = false, preferEmailColumn = false) {
+async function pasteEmailInMatchingFrameInput(
+  tabId,
+  email,
+  preferUpperPeopleSearch = false,
+  preferEmailColumn = false,
+  isM365 = false,
+  progressInfo = null
+) {
   const start = Date.now();
-  const maxWaitMs = 25000;
+  const maxWaitMs = isM365 ? 60000 : 25000;
   let mainRes = null;
+  let lastStatusUpdate = 0;
 
-  // Retry loop handles SSO redirects (like M365 login.microsoftonline.com -> admin.microsoft.com)
+  // Retry loop handles SSO redirects (like M365 login.microsoftonline.com -> admin.microsoft.com / admin.cloud.microsoft)
   // and returns immediately on the first attempt as soon as the search input is found and searched!
   while (Date.now() - start < maxWaitMs) {
-    await waitForTabComplete(tabId, 10000);
+    await waitForTabComplete(tabId, isM365 ? 20000 : 10000);
+
+    if (isM365) {
+      const curTab = await chrome.tabs.get(tabId).catch(() => null);
+      if (progressInfo && Date.now() - lastStatusUpdate > 2800) {
+        lastStatusUpdate = Date.now();
+        const elapsedSec = Math.round((Date.now() - start) / 1000);
+        await updateRunState({
+          running: true,
+          progress: progressInfo.progress,
+          total: progressInfo.total,
+          statusText: `[${progressInfo.progress}/${progressInfo.total}] ${progressInfo.siteName}: Waiting for Active Users page to finish loading... (${elapsedSec}s)`
+        });
+      }
+      if (curTab?.url && isMicrosoftSsoRedirectUrl(curTab.url)) {
+        await sleep(500);
+        continue;
+      }
+    }
+
     await ensureContentScriptReady(tabId);
 
     mainRes = await chrome.tabs.sendMessage(tabId, {
       type: 'LOCATE_AND_PASTE_EMAIL',
       email,
       preferUpperPeopleSearch,
-      preferEmailColumn
+      preferEmailColumn,
+      isM365,
+      maxPollMs: isM365 ? 2500 : 12000
     }).catch(() => null);
 
     if (mainRes?.foundInput) {
       return mainRes;
+    }
+
+    if (isM365 && mainRes?.stillLoading) {
+      await sleep(350);
+      continue;
     }
 
     // Also check all sub-frames in case the search box is inside an iframe (e.g. PagerDuty / Lucidchart)
@@ -163,14 +257,28 @@ async function pasteEmailInMatchingFrameInput(tabId, email, preferUpperPeopleSea
     try {
       const frameResults = await chrome.scripting.executeScript({
         target: { tabId, allFrames: true },
-        args: [email, preferUpperPeopleSearch, preferEmailColumn],
-        func: (userEmail, isUpperPeople, isEmailCol) => {
+        args: [email, preferUpperPeopleSearch, preferEmailColumn, isM365],
+        func: (userEmail, isUpperPeople, isEmailCol, m365Mode) => {
+          const host = location.hostname.toLowerCase();
+          const onM365 = m365Mode || host.includes('microsoft.com') || host.includes('cloud.microsoft');
+          if (onM365 && (host.includes('microsoftonline.com') || host.includes('login.live.com'))) {
+            return false;
+          }
+
           const inputs = Array.from(document.querySelectorAll(
             'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="password"]), [role="searchbox"], [role="combobox"]'
           )).filter(el => {
             if (el.id === 'tua-ctrlf-input' || el.disabled || el.readOnly) return false;
             const r = el.getBoundingClientRect();
-            return r.width > 20 && r.height > 10;
+            if (r.width <= 20 || r.height <= 10) return false;
+            if (onM365) {
+              if (r.top < 68) return false;
+              if (window.innerWidth > 760 && r.left < 225) return false;
+              if (el.closest && el.closest('nav, [role="navigation"], #O365_Header, #O365_SearchBoxContainer, [role="banner"]')) {
+                return false;
+              }
+            }
+            return true;
           });
 
           let target = null;
@@ -182,6 +290,10 @@ async function pasteEmailInMatchingFrameInput(tabId, email, preferUpperPeopleSea
               (el.getAttribute('name') || '') + ' ' +
               (el.getAttribute('id') || '')
             ).toLowerCase();
+
+            if (onM365 && (desc.includes('navigation') || desc.includes('copilot'))) {
+              continue;
+            }
 
             if (isEmailCol && (desc.includes('email') || desc.includes('e-mail') || el.getAttribute('type') === 'email')) {
               target = el;
@@ -231,19 +343,19 @@ async function pasteEmailInMatchingFrameInput(tabId, email, preferUpperPeopleSea
     } catch (_) {}
 
     if (foundInSubFrame) {
-      await sleep(800);
+      await sleep(isM365 ? 2500 : 800);
       return { foundInput: true };
     }
 
-    await sleep(300);
+    await sleep(350);
   }
 
   return mainRes;
 }
 
-async function captureTabEvidence({ tabId, siteName, siteIndex, stepLabel, activeQuery, email, hideCtrlFOverlay = false, autoDownload = false }) {
+async function captureTabEvidence({ tabId, siteName, siteIndex, stepLabel, activeQuery, email, hideCtrlFOverlay = false, autoDownload = false, isM365 = false }) {
   const tab = await chrome.tabs.update(tabId, { active: true });
-  await sleep(150);
+  await sleep(isM365 ? 300 : 150);
 
   let details = {
     url: tab?.url || '',
@@ -260,15 +372,16 @@ async function captureTabEvidence({ tabId, siteName, siteIndex, stepLabel, activ
     const prep = await chrome.tabs.sendMessage(tabId, {
       type: 'PREPARE_FOR_SCREENSHOT',
       email,
-      hideCtrlFOverlay
+      hideCtrlFOverlay,
+      isM365
     });
     if (prep?.details) {
       details = prep.details;
     }
   } catch (_) {}
 
-  await sleep(80);
-  const screenshotDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+  await sleep(isM365 ? 220 : 80);
+  const screenshotDataUrl = await captureVisibleTabWithRetry(tab.windowId);
 
   try {
     await chrome.tabs.sendMessage(tabId, { type: 'RESTORE_AFTER_SCREENSHOT' });
@@ -307,13 +420,14 @@ async function runSingleSiteOnTab(site, tabId, config, progressIndex, totalSites
   const email = (config.userEmail || '').trim();
   const kw1 = (config.keyword1 || 'reporting').trim();
   const kw2 = (config.keyword2 || 'tableau').trim();
+  const isM365 = isM365Site(site);
   const settleMs = Math.max(250, (Number(config.pageLoadWaitSec) || 1) * 500);
   const autoDownload = Boolean(config.autoDownloadScreenshots);
 
   await chrome.tabs.update(tabId, { active: true });
-  await waitForTabComplete(tabId, 12000);
+  await waitForTabComplete(tabId, isM365 ? 25000 : 12000);
   await ensureContentScriptReady(tabId);
-  await sleep(settleMs);
+  await sleep(isM365 ? Math.max(800, settleMs) : settleMs);
 
   if (site.mode === 'user_groups_ctrlf') {
     await updateRunState({
@@ -395,10 +509,17 @@ async function runSingleSiteOnTab(site, tabId, config, progressIndex, totalSites
       running: true,
       progress: progressIndex,
       total: totalSites,
-      statusText: `[${progressIndex}/${totalSites}] ${site.name}: Pasting "${email}" in ${isEmailCol ? 'Email column' : 'search field'}...`
+      statusText: `[${progressIndex}/${totalSites}] ${site.name}: ${isM365 ? 'Waiting for Active Users & searching' : 'Pasting'} "${email}"...`
     });
-    await pasteEmailInMatchingFrameInput(tabId, email, false, isEmailCol);
-    await sleep(250);
+    await pasteEmailInMatchingFrameInput(
+      tabId,
+      email,
+      false,
+      isEmailCol,
+      isM365,
+      { progress: progressIndex, total: totalSites, siteName: site.name }
+    );
+    await sleep(isM365 ? 500 : 250);
 
     await captureTabEvidence({
       tabId,
@@ -408,7 +529,8 @@ async function runSingleSiteOnTab(site, tabId, config, progressIndex, totalSites
       activeQuery: email,
       email,
       hideCtrlFOverlay: true,
-      autoDownload
+      autoDownload,
+      isM365
     });
   } else if (site.mode === 'ctrlf_sheet') {
     const queryToUse = email || kw1;
@@ -543,6 +665,227 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message.type === 'STOP_AUDIT') {
         await updateRunState({ cancelRequested: true, running: false, statusText: 'Stopping audit...' });
         sendResponse({ ok: true });
+        return;
+      }
+
+      if (message.type === 'PREPARE_MULTI_PASTE_TABS') {
+        const allTabs = await chrome.tabs.query({});
+        for (const t of allTabs) {
+          if (t.id && t.url && /^https?:\/\//i.test(t.url)) {
+            ensureContentScriptReady(t.id).catch(() => {});
+          }
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (message.type === 'PASTE_ALL_SCREENSHOTS_SEQUENTIALLY') {
+        const tabId = sender?.tab?.id;
+        const frameId = sender?.frameId ?? 0;
+        if (!tabId) {
+          sendResponse({ ok: false, error: 'No target tab' });
+          return;
+        }
+
+        const { auditResults = [] } = await chrome.storage.local.get('auditResults');
+        const shots = auditResults
+          .filter(r => r.screenshotDataUrl)
+          .map((r, i) => ({
+            dataUrl: r.screenshotDataUrl,
+            filename: r.filename || `Audit_Screenshot_${i + 1}.png`
+          }));
+
+        if (shots.length === 0) {
+          sendResponse({ ok: false, error: 'No screenshots available' });
+          return;
+        }
+
+        await chrome.scripting.executeScript({
+          target: { tabId, frameIds: [frameId] },
+          world: 'MAIN',
+          args: [shots, message.markerId || ''],
+          func: async (shotList, markerId) => {
+            const wait = (ms) => new Promise(r => setTimeout(r, ms));
+
+            function dataUrlToFile(dataUrl, filename) {
+              const parts = dataUrl.split(',');
+              const mimeMatch = parts[0].match(/:(.*?);/);
+              const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+              const binStr = atob(parts[1]);
+              const bytes = new Uint8Array(binStr.length);
+              for (let j = 0; j < binStr.length; j++) {
+                bytes[j] = binStr.charCodeAt(j);
+              }
+              return new File([bytes], filename, { type: mime, lastModified: Date.now() });
+            }
+
+            function getPmView(el) {
+              let cur = el;
+              while (cur) {
+                if (cur.pmViewDesc && cur.pmViewDesc.view) return cur.pmViewDesc.view;
+                cur = cur.parentElement;
+              }
+              const pmRoot = document.querySelector('.ProseMirror');
+              return pmRoot?.pmViewDesc?.view || null;
+            }
+
+            function findMarkedEditor(mId) {
+              if (!mId) return null;
+              const direct = document.querySelector(`[data-tua-paste-target="${mId}"]`);
+              if (direct) return direct;
+              for (const ifr of document.querySelectorAll('iframe')) {
+                try {
+                  const found = ifr.contentDocument?.querySelector(`[data-tua-paste-target="${mId}"]`);
+                  if (found) return found;
+                } catch (_) {}
+              }
+              return null;
+            }
+
+            const editorEl =
+              findMarkedEditor(markerId) ||
+              document.activeElement?.closest?.('.ProseMirror, [contenteditable="true"], textarea') ||
+              document.querySelector('.ProseMirror[contenteditable="true"]') ||
+              document.activeElement ||
+              document.body;
+
+            if (editorEl?.removeAttribute && markerId) {
+              editorEl.removeAttribute('data-tua-paste-target');
+            }
+
+            // Capture ProseMirror Selection class while cursor is a TextSelection before first paste
+            const initialView = getPmView(editorEl);
+            const PmSelectionClass = initialView?.state?.selection?.constructor || null;
+
+            // Floating progress badge so user sees each separate image pasting
+            let toast = document.getElementById('tua-paste-toast');
+            if (!toast) {
+              toast = document.createElement('div');
+              toast.id = 'tua-paste-toast';
+              toast.style.cssText =
+                'position:fixed;top:16px;right:16px;z-index:2147483647;background:#0f172a;color:#f8fafc;' +
+                'padding:10px 16px;border-radius:8px;font:600 13px/1.4 system-ui,sans-serif;' +
+                'box-shadow:0 10px 25px rgba(0,0,0,0.35);border:1px solid #22c55e;pointer-events:none;';
+              document.documentElement.appendChild(toast);
+            }
+
+            function advanceCursorBelowLastImage(el) {
+              const view = getPmView(el);
+              if (view && view.state && view.dispatch) {
+                try {
+                  let tr = view.state.tr;
+                  const paragraphType = view.state.schema?.nodes?.paragraph;
+                  const lastChild = tr.doc.lastChild;
+                  if (paragraphType && (!lastChild || lastChild.type !== paragraphType || lastChild.content.size > 0)) {
+                    tr = tr.insert(tr.doc.content.size, paragraphType.create());
+                  }
+                  const SelCtor = PmSelectionClass || view.state.selection?.constructor;
+                  if (SelCtor && typeof SelCtor.atEnd === 'function') {
+                    tr = tr.setSelection(SelCtor.atEnd(tr.doc));
+                  }
+                  view.dispatch(tr);
+                  view.focus();
+                  return;
+                } catch (_) {}
+              }
+
+              if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+                const val = el.value || '';
+                if (val.length > 0 && !val.endsWith('\n')) {
+                  el.value = val + '\n';
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                el.selectionStart = el.selectionEnd = el.value.length;
+                el.focus();
+                return;
+              }
+
+              try {
+                el.focus();
+                const p = document.createElement('p');
+                p.appendChild(document.createElement('br'));
+                el.appendChild(p);
+                const sel = window.getSelection();
+                if (sel) {
+                  const range = document.createRange();
+                  range.setStart(p, 0);
+                  range.collapse(true);
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                }
+              } catch (_) {}
+            }
+
+            for (let i = 0; i < shotList.length; i++) {
+              toast.textContent = `📋 Pasting separate image ${i + 1} of ${shotList.length}...`;
+              if (editorEl?.focus) editorEl.focus();
+
+              const viewBefore = getPmView(editorEl);
+              const prevDocSize = viewBefore?.state?.doc?.content?.size ?? -1;
+              const prevChildCount = viewBefore?.state?.doc?.childCount ?? -1;
+              const prevHtmlLen = editorEl?.innerHTML?.length ?? 0;
+
+              const file = dataUrlToFile(shotList[i].dataUrl, shotList[i].filename);
+              const dt = new DataTransfer();
+              dt.items.add(file);
+
+              const pasteEvt = new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                clipboardData: dt
+              });
+              editorEl.dispatchEvent(pasteEvt);
+
+              // Wait until editor inserts this image placeholder before moving cursor for the next image
+              let inserted = false;
+              const waitStart = Date.now();
+              while (Date.now() - waitStart < 900) {
+                await wait(70);
+                const curView = getPmView(editorEl);
+                if (curView?.state?.doc) {
+                  if (curView.state.doc.content.size !== prevDocSize || curView.state.doc.childCount !== prevChildCount) {
+                    inserted = true;
+                    break;
+                  }
+                } else if ((editorEl?.innerHTML?.length ?? 0) !== prevHtmlLen) {
+                  inserted = true;
+                  break;
+                }
+              }
+
+              // Fallback: if paste didn't insert into custom dropzone editor, dispatch drop event with single image file
+              if (!inserted) {
+                try {
+                  const dropDt = new DataTransfer();
+                  dropDt.items.add(file);
+                  const dropEvt = new DragEvent('drop', {
+                    bubbles: true,
+                    cancelable: true,
+                    composed: true,
+                    dataTransfer: dropDt
+                  });
+                  editorEl.dispatchEvent(dropEvt);
+                  await wait(350);
+                } catch (_) {}
+              } else {
+                await wait(140);
+              }
+
+              if (i < shotList.length - 1) {
+                advanceCursorBelowLastImage(editorEl);
+                await wait(90);
+              }
+            }
+
+            toast.textContent = `✅ Pasted all ${shotList.length} separate screenshots!`;
+            setTimeout(() => {
+              toast?.remove();
+            }, 2200);
+          }
+        });
+
+        sendResponse({ ok: true, count: shots.length });
         return;
       }
 

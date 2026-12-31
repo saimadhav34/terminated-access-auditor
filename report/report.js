@@ -30,48 +30,40 @@ function loadImage(dataUrl) {
   });
 }
 
-// Copy ONLY pure screenshots (zero text, zero headers, zero "Query:" labels)
+// Copy all screenshots as separate individual images (never stitched into one vertical photo!)
 async function copyAllScreenshotsToClipboard(results) {
   const validShots = (results || []).filter(r => r.screenshotDataUrl);
   if (validShots.length === 0) {
     throw new Error('No screenshots available to copy.');
   }
 
-  const loadedImages = await Promise.all(validShots.map(r => loadImage(r.screenshotDataUrl)));
+  const batchId = `tua_batch_${Date.now()}`;
+  await chrome.storage.local.set({
+    tuaMultiPasteBatch: {
+      batchId,
+      copiedAt: Date.now(),
+      count: validShots.length
+    }
+  });
 
-  const GAP_HEIGHT = 8;
-  const maxWidth = Math.max(...loadedImages.map(img => img.naturalWidth || img.width || 1280));
-  const totalHeight = loadedImages.reduce(
-    (sum, img, idx) => sum + (img.naturalHeight || img.height || 720) + (idx < loadedImages.length - 1 ? GAP_HEIGHT : 0),
-    0
-  );
+  // Ensure already-open Jira / ticket tabs have content script ready for separate-image Ctrl+V paste
+  chrome.runtime.sendMessage({ type: 'PREPARE_MULTI_PASTE_TABS' }).catch(() => {});
 
-  const canvas = document.createElement('canvas');
-  canvas.width = maxWidth;
-  canvas.height = totalHeight;
-  const ctx = canvas.getContext('2d');
-
-  let yOffset = 0;
-  for (let i = 0; i < validShots.length; i++) {
-    const img = loadedImages[i];
-    const w = img.naturalWidth || img.width;
-    const h = img.naturalHeight || img.height;
-    ctx.drawImage(img, 0, yOffset, w, h);
-    yOffset += h + GAP_HEIGHT;
-  }
-
-  const stitchedPngBlob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-
-  // Pure <img> tags only — no text or headers at all
-  const htmlParts = validShots.map(r => `<img src="${r.screenshotDataUrl}" style="max-width:100%;display:block;margin-bottom:8px;" />`).join('');
-  const htmlBlob = new Blob([`<div>${htmlParts}</div>`], { type: 'text/html' });
+  // Separate <p><img /></p> tags (no stitched image/png blob!)
+  const htmlParts = validShots
+    .map((r, i) => `<p><img src="${r.screenshotDataUrl}" alt="${escapeHtml(r.filename || `Screenshot_${i + 1}.png`)}" style="max-width:100%;display:block;margin-bottom:12px;" /></p>`)
+    .join('');
+  const htmlBlob = new Blob([`<div data-tua-batch="${batchId}">${htmlParts}</div>`], { type: 'text/html' });
+  const textBlob = new Blob([`[TUA_BATCH:${batchId}]`], { type: 'text/plain' });
 
   await navigator.clipboard.write([
     new ClipboardItem({
-      'image/png': stitchedPngBlob,
-      'text/html': htmlBlob
+      'text/html': htmlBlob,
+      'text/plain': textBlob
     })
   ]);
+
+  return validShots.length;
 }
 
 async function copySingleScreenshotToClipboard(dataUrl) {
@@ -181,16 +173,16 @@ async function loadAndRenderReport() {
 
 copyAllImagesBtn.addEventListener('click', async () => {
   try {
-    copyAllImagesBtn.textContent = '⏳ Copying All Images...';
-    await copyAllScreenshotsToClipboard(cachedResults);
-    copyAllImagesBtn.textContent = `✅ Copied All ${cachedResults.length} Screenshots! Press Ctrl+V to Paste`;
+    copyAllImagesBtn.textContent = '⏳ Copying Separate Images...';
+    const count = await copyAllScreenshotsToClipboard(cachedResults);
+    copyAllImagesBtn.textContent = `✅ Copied ${count} Separate Screenshots! Press Ctrl+V in Jira`;
     setTimeout(() => {
-      copyAllImagesBtn.textContent = '📋 Copy All Screenshots (Paste All with Ctrl+V)';
+      copyAllImagesBtn.textContent = '📋 Copy All Separate Screenshots (Ctrl+V)';
     }, 3000);
   } catch (err) {
     copyAllImagesBtn.textContent = `⚠️ ${err?.message || 'Nothing to copy'}`;
     setTimeout(() => {
-      copyAllImagesBtn.textContent = '📋 Copy All Screenshots (Paste All with Ctrl+V)';
+      copyAllImagesBtn.textContent = '📋 Copy All Separate Screenshots (Ctrl+V)';
     }, 2500);
   }
 });
