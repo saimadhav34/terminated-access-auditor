@@ -700,144 +700,150 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
 
-        await chrome.scripting.executeScript({
-          target: { tabId, frameIds: [frameId] },
-          world: 'MAIN',
-          args: [shots, message.markerId || ''],
-          func: async (shotList, markerId) => {
-            const wait = (ms) => new Promise(r => setTimeout(r, ms));
+        const markerId = message.markerId || '';
 
-            function dataUrlToFile(dataUrl, filename) {
-              const parts = dataUrl.split(',');
-              const mimeMatch = parts[0].match(/:(.*?);/);
-              const mime = mimeMatch ? mimeMatch[1] : 'image/png';
-              const binStr = atob(parts[1]);
-              const bytes = new Uint8Array(binStr.length);
-              for (let j = 0; j < binStr.length; j++) {
-                bytes[j] = binStr.charCodeAt(j);
-              }
-              return new File([bytes], filename, { type: mime, lastModified: Date.now() });
-            }
+        // Send ONE screenshot per executeScript call so we NEVER hit Chrome's multi-megabyte IPC payload limit!
+        for (let i = 0; i < shots.length; i++) {
+          await chrome.scripting.executeScript({
+            target: { tabId, frameIds: [frameId] },
+            world: 'MAIN',
+            args: [shots[i].dataUrl, shots[i].filename, i, shots.length, markerId],
+            func: async (dataUrl, filename, idx, total, mId) => {
+              const wait = (ms) => new Promise(r => setTimeout(r, ms));
 
-            function getPmView(el) {
-              let cur = el;
-              while (cur) {
-                if (cur.pmViewDesc && cur.pmViewDesc.view) return cur.pmViewDesc.view;
-                cur = cur.parentElement;
-              }
-              const pmRoot = document.querySelector('.ProseMirror');
-              return pmRoot?.pmViewDesc?.view || null;
-            }
-
-            function findMarkedEditor(mId) {
-              if (!mId) return null;
-              const direct = document.querySelector(`[data-tua-paste-target="${mId}"]`);
-              if (direct) return direct;
-              for (const ifr of document.querySelectorAll('iframe')) {
-                try {
-                  const found = ifr.contentDocument?.querySelector(`[data-tua-paste-target="${mId}"]`);
-                  if (found) return found;
-                } catch (_) {}
-              }
-              return null;
-            }
-
-            const editorEl =
-              findMarkedEditor(markerId) ||
-              document.activeElement?.closest?.('.ProseMirror, [contenteditable="true"], textarea') ||
-              document.querySelector('.ProseMirror[contenteditable="true"]') ||
-              document.activeElement ||
-              document.body;
-
-            if (editorEl?.removeAttribute && markerId) {
-              editorEl.removeAttribute('data-tua-paste-target');
-            }
-
-            // Capture ProseMirror Selection class while cursor is a TextSelection before first paste
-            const initialView = getPmView(editorEl);
-            const PmSelectionClass = initialView?.state?.selection?.constructor || null;
-
-            // Floating progress badge so user sees each separate image pasting
-            let toast = document.getElementById('tua-paste-toast');
-            if (!toast) {
-              toast = document.createElement('div');
-              toast.id = 'tua-paste-toast';
-              toast.style.cssText =
-                'position:fixed;top:16px;right:16px;z-index:2147483647;background:#0f172a;color:#f8fafc;' +
-                'padding:10px 16px;border-radius:8px;font:600 13px/1.4 system-ui,sans-serif;' +
-                'box-shadow:0 10px 25px rgba(0,0,0,0.35);border:1px solid #22c55e;pointer-events:none;';
-              document.documentElement.appendChild(toast);
-            }
-
-            function advanceCursorBelowLastImage(el) {
-              const view = getPmView(el);
-              if (view && view.state && view.dispatch) {
-                try {
-                  let tr = view.state.tr;
-                  const paragraphType = view.state.schema?.nodes?.paragraph;
-                  const lastChild = tr.doc.lastChild;
-                  if (paragraphType && (!lastChild || lastChild.type !== paragraphType || lastChild.content.size > 0)) {
-                    tr = tr.insert(tr.doc.content.size, paragraphType.create());
-                  }
-                  const SelCtor = PmSelectionClass || view.state.selection?.constructor;
-                  if (SelCtor && typeof SelCtor.atEnd === 'function') {
-                    tr = tr.setSelection(SelCtor.atEnd(tr.doc));
-                  }
-                  view.dispatch(tr);
-                  view.focus();
-                  return;
-                } catch (_) {}
-              }
-
-              if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-                const val = el.value || '';
-                if (val.length > 0 && !val.endsWith('\n')) {
-                  el.value = val + '\n';
-                  el.dispatchEvent(new Event('input', { bubbles: true }));
+              function dataUrlToFile(dUrl, fname) {
+                const parts = dUrl.split(',');
+                const mimeMatch = parts[0].match(/:(.*?);/);
+                const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+                const binStr = atob(parts[1]);
+                const bytes = new Uint8Array(binStr.length);
+                for (let j = 0; j < binStr.length; j++) {
+                  bytes[j] = binStr.charCodeAt(j);
                 }
-                el.selectionStart = el.selectionEnd = el.value.length;
-                el.focus();
-                return;
+                return new File([bytes], fname, { type: mime, lastModified: Date.now() });
               }
 
-              try {
-                el.focus();
-                const p = document.createElement('p');
-                p.appendChild(document.createElement('br'));
-                el.appendChild(p);
-                const sel = window.getSelection();
-                if (sel) {
-                  const range = document.createRange();
-                  range.setStart(p, 0);
-                  range.collapse(true);
-                  sel.removeAllRanges();
-                  sel.addRange(range);
+              function getPmView(el) {
+                let cur = el;
+                while (cur) {
+                  if (cur.pmViewDesc && cur.pmViewDesc.view) return cur.pmViewDesc.view;
+                  cur = cur.parentElement;
                 }
-              } catch (_) {}
-            }
+                const pmRoot = document.querySelector('.ProseMirror[contenteditable="true"], .ProseMirror');
+                return pmRoot?.pmViewDesc?.view || null;
+              }
 
-            for (let i = 0; i < shotList.length; i++) {
-              toast.textContent = `📋 Pasting separate image ${i + 1} of ${shotList.length}...`;
-              if (editorEl?.focus) editorEl.focus();
+              function findTargetEditor(id) {
+                if (id) {
+                  const direct = document.querySelector(`[data-tua-paste-target="${id}"]`);
+                  if (direct) return direct;
+                  for (const ifr of document.querySelectorAll('iframe')) {
+                    try {
+                      const inFrame = ifr.contentDocument?.querySelector(`[data-tua-paste-target="${id}"]`);
+                      if (inFrame) return inFrame;
+                    } catch (_) {}
+                  }
+                }
+                return (
+                  document.activeElement?.closest?.('.ProseMirror[contenteditable="true"], [role="textbox"][contenteditable="true"], [contenteditable="true"], textarea') ||
+                  document.querySelector('.ProseMirror[contenteditable="true"], div[role="textbox"][contenteditable="true"]') ||
+                  document.activeElement ||
+                  document.body
+                );
+              }
+
+              const editorEl = findTargetEditor(mId);
+
+              // Show progress toast so user sees each separate image dropping in
+              let toast = document.getElementById('tua-paste-toast');
+              if (!toast) {
+                toast = document.createElement('div');
+                toast.id = 'tua-paste-toast';
+                toast.style.cssText =
+                  'position:fixed;top:16px;right:16px;z-index:2147483647;background:#0f172a;color:#f8fafc;' +
+                  'padding:10px 16px;border-radius:8px;font:600 13px/1.4 system-ui,sans-serif;' +
+                  'box-shadow:0 10px 25px rgba(0,0,0,0.35);border:1px solid #22c55e;pointer-events:none;';
+                document.documentElement.appendChild(toast);
+              }
+              toast.textContent = `📋 Pasting separate image ${idx + 1} of ${total}...`;
 
               const viewBefore = getPmView(editorEl);
-              const prevDocSize = viewBefore?.state?.doc?.content?.size ?? -1;
-              const prevChildCount = viewBefore?.state?.doc?.childCount ?? -1;
+              if (idx === 0 && viewBefore?.state?.selection?.constructor) {
+                window.__tuaPmSelClass = viewBefore.state.selection.constructor;
+              }
+
+              // Move cursor below previous image before pasting image 2..N so each screenshot is a separate block
+              if (idx > 0) {
+                if (viewBefore && viewBefore.state && viewBefore.dispatch) {
+                  try {
+                    let tr = viewBefore.state.tr;
+                    const paragraphType = viewBefore.state.schema?.nodes?.paragraph;
+                    const lastChild = tr.doc.lastChild;
+                    if (paragraphType && (!lastChild || lastChild.type !== paragraphType || lastChild.content.size > 0)) {
+                      tr = tr.insert(tr.doc.content.size, paragraphType.create());
+                    }
+                    const SelCtor = window.__tuaPmSelClass || viewBefore.state.selection?.constructor;
+                    if (SelCtor && typeof SelCtor.atEnd === 'function') {
+                      tr = tr.setSelection(SelCtor.atEnd(tr.doc));
+                    }
+                    viewBefore.dispatch(tr);
+                    viewBefore.focus();
+                  } catch (_) {}
+                } else if (editorEl.tagName === 'TEXTAREA' || editorEl.tagName === 'INPUT') {
+                  const val = editorEl.value || '';
+                  if (val.length > 0 && !val.endsWith('\n')) {
+                    editorEl.value = val + '\n';
+                    editorEl.dispatchEvent(new Event('input', { bubbles: true }));
+                  }
+                  editorEl.selectionStart = editorEl.selectionEnd = editorEl.value.length;
+                } else {
+                  try {
+                    const p = document.createElement('p');
+                    p.appendChild(document.createElement('br'));
+                    editorEl.appendChild(p);
+                    const sel = window.getSelection();
+                    if (sel) {
+                      const range = document.createRange();
+                      range.setStart(p, 0);
+                      range.collapse(true);
+                      sel.removeAllRanges();
+                      sel.addRange(range);
+                    }
+                  } catch (_) {}
+                }
+                await wait(90);
+              }
+
+              if (editorEl?.focus) editorEl.focus();
+
+              const curViewPre = getPmView(editorEl);
+              const prevDocSize = curViewPre?.state?.doc?.content?.size ?? -1;
+              const prevChildCount = curViewPre?.state?.doc?.childCount ?? -1;
               const prevHtmlLen = editorEl?.innerHTML?.length ?? 0;
 
-              const file = dataUrlToFile(shotList[i].dataUrl, shotList[i].filename);
+              const file = dataUrlToFile(dataUrl, filename);
               const dt = new DataTransfer();
               dt.items.add(file);
 
-              const pasteEvt = new ClipboardEvent('paste', {
-                bubbles: true,
-                cancelable: true,
-                composed: true,
-                clipboardData: dt
-              });
+              let pasteEvt;
+              try {
+                pasteEvt = new ClipboardEvent('paste', {
+                  bubbles: true,
+                  cancelable: true,
+                  composed: true,
+                  clipboardData: dt
+                });
+                if (!pasteEvt.clipboardData || pasteEvt.clipboardData.files.length === 0) {
+                  pasteEvt = new Event('paste', { bubbles: true, cancelable: true, composed: true });
+                  Object.defineProperty(pasteEvt, 'clipboardData', { value: dt, configurable: true });
+                }
+              } catch (_) {
+                pasteEvt = new Event('paste', { bubbles: true, cancelable: true, composed: true });
+                Object.defineProperty(pasteEvt, 'clipboardData', { value: dt, configurable: true });
+              }
+
               editorEl.dispatchEvent(pasteEvt);
 
-              // Wait until editor inserts this image placeholder before moving cursor for the next image
               let inserted = false;
               const waitStart = Date.now();
               while (Date.now() - waitStart < 900) {
@@ -854,7 +860,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 }
               }
 
-              // Fallback: if paste didn't insert into custom dropzone editor, dispatch drop event with single image file
               if (!inserted) {
                 try {
                   const dropDt = new DataTransfer();
@@ -872,18 +877,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 await wait(140);
               }
 
-              if (i < shotList.length - 1) {
-                advanceCursorBelowLastImage(editorEl);
-                await wait(90);
+              if (idx === total - 1) {
+                if (editorEl?.removeAttribute && mId) {
+                  editorEl.removeAttribute('data-tua-paste-target');
+                }
+                toast.textContent = `✅ Pasted all ${total} separate screenshots!`;
+                setTimeout(() => {
+                  toast?.remove();
+                }, 2200);
               }
             }
-
-            toast.textContent = `✅ Pasted all ${shotList.length} separate screenshots!`;
-            setTimeout(() => {
-              toast?.remove();
-            }, 2200);
-          }
-        });
+          });
+        }
 
         sendResponse({ ok: true, count: shots.length });
         return;

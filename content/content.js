@@ -1,7 +1,7 @@
 // Terminated User Access Auditor - Precision Site-Aware Content Script (Smart Render & Spinner Detection)
 (() => {
-  if (window.__tuaContentLoadedV14) return;
-  window.__tuaContentLoadedV14 = true;
+  if (window.__tuaContentLoadedV15) return;
+  window.__tuaContentLoadedV15 = true;
   document.querySelectorAll('#tua-helper-bar').forEach(el => el.remove());
 
   let currentHighlightedElements = [];
@@ -1048,15 +1048,18 @@
   let isMultiPasting = false;
 
   function onCaptureMultiScreenshotPaste(event) {
+    // If extension was reloaded and this is an orphaned content script, detach self without blocking Ctrl+V!
+    if (!chrome?.runtime?.id) {
+      try {
+        event.currentTarget?.removeEventListener?.('paste', onCaptureMultiScreenshotPaste, true);
+      } catch (_) {}
+      return;
+    }
+
     if (!event.isTrusted) return;
     const html = event.clipboardData?.getData('text/html') || '';
     const text = event.clipboardData?.getData('text/plain') || '';
     if (!html.includes('data-tua-batch=') && !text.startsWith('[TUA_BATCH:')) {
-      return;
-    }
-
-    // Google Docs natively pastes separate <p><img .../></p> elements from text/html
-    if (location.hostname === 'docs.google.com' && location.pathname.startsWith('/document/')) {
       return;
     }
 
@@ -1069,7 +1072,10 @@
     const doc = event.target?.ownerDocument || document;
     const rawTarget = event.target instanceof Element ? event.target : doc.activeElement;
     const editorEl =
-      rawTarget?.closest?.('.ProseMirror, [contenteditable="true"], textarea, input') ||
+      rawTarget?.closest?.('.ProseMirror[contenteditable="true"], [role="textbox"][contenteditable="true"], [contenteditable="true"], textarea, input') ||
+      rawTarget?.querySelector?.('.ProseMirror[contenteditable="true"], [role="textbox"][contenteditable="true"], [contenteditable="true"], textarea') ||
+      doc.activeElement?.closest?.('.ProseMirror[contenteditable="true"], [contenteditable="true"], textarea') ||
+      doc.querySelector('.ProseMirror[contenteditable="true"], div[role="textbox"][contenteditable="true"]') ||
       doc.activeElement ||
       doc.body;
 
@@ -1084,7 +1090,7 @@
     }).catch(() => {}).finally(() => {
       setTimeout(() => {
         isMultiPasting = false;
-      }, 1000);
+      }, 800);
     });
   }
 

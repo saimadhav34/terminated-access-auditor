@@ -30,7 +30,7 @@ function loadImage(dataUrl) {
   });
 }
 
-// Copy all screenshots as separate individual images (never stitched into one vertical photo!)
+// Copy lightweight batch marker so Ctrl+V pastes each screenshot separately via background worker (no 25MB clipboard limit!)
 async function copyAllScreenshotsToClipboard(results) {
   const validShots = (results || []).filter(r => r.screenshotDataUrl);
   if (validShots.length === 0) {
@@ -47,13 +47,9 @@ async function copyAllScreenshotsToClipboard(results) {
   });
 
   // Ensure already-open Jira / ticket tabs have content script ready for separate-image Ctrl+V paste
-  chrome.runtime.sendMessage({ type: 'PREPARE_MULTI_PASTE_TABS' }).catch(() => {});
+  await chrome.runtime.sendMessage({ type: 'PREPARE_MULTI_PASTE_TABS' }).catch(() => {});
 
-  // Separate <p><img /></p> tags (no stitched image/png blob!)
-  const htmlParts = validShots
-    .map((r, i) => `<p><img src="${r.screenshotDataUrl}" alt="${escapeHtml(r.filename || `Screenshot_${i + 1}.png`)}" style="max-width:100%;display:block;margin-bottom:12px;" /></p>`)
-    .join('');
-  const htmlBlob = new Blob([`<div data-tua-batch="${batchId}">${htmlParts}</div>`], { type: 'text/html' });
+  const htmlBlob = new Blob([`<span data-tua-batch="${batchId}"></span>`], { type: 'text/html' });
   const textBlob = new Blob([`[TUA_BATCH:${batchId}]`], { type: 'text/plain' });
 
   await navigator.clipboard.write([

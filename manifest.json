@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Terminated User Access Auditor (6-Site Screenshot & Group Checker)",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Automates terminated user access verification across PagerDuty, M365 Admin Center, Lucidchart, Bigstock Admin, Shutterstock Inc Person, and Google Sheets with Ctrl+F reporting/tableau checks, screenshots, and audit details.",
   "permissions": [
     "storage",
